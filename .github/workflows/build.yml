@@ -1,0 +1,436 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+      - name: Tulis kode proyek
+        run: |
+          mkdir -p "$(dirname "app/build.gradle.kts")"
+          cat > "app/build.gradle.kts" <<'XEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+          android {
+              namespace = "com.rizz.proxy"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.rizz.proxy"
+                  minSdk = 24
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildFeatures { compose = true }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.material:material-icons-extended")
+              implementation("androidx.activity:activity-compose:1.9.3")
+              implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+          }
+          XEOF
+          mkdir -p "$(dirname "app/src/main/AndroidManifest.xml")"
+          cat > "app/src/main/AndroidManifest.xml" <<'XEOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application android:label="RIZZ PROXY" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          XEOF
+          mkdir -p "$(dirname "app/src/main/java/com/rizz/proxy/Data.kt")"
+          cat > "app/src/main/java/com/rizz/proxy/Data.kt" <<'XEOF'
+          package com.rizz.proxy
+
+          import android.os.SystemClock
+          import androidx.compose.runtime.*
+          import androidx.lifecycle.ViewModel
+          import androidx.lifecycle.viewModelScope
+          import kotlinx.coroutines.*
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          // Semua server fiktif. IP memakai rentang khusus dokumentasi/pengujian.
+          data class Server(val flag: String, val city: String, val country: String,
+                            val isp: String, val asn: Int, val prefix: String, val ping: Int)
+
+          val servers = listOf(
+              Server("🇮🇩", "Jakarta", "Indonesia", "Nusantara Net (demo)", 64512, "203.0.113", 18),
+              Server("🇸🇬", "Singapura", "Singapura", "Lion City Link (demo)", 64513, "198.51.100", 34),
+              Server("🇯🇵", "Tokyo", "Jepang", "Sakura Fiber (demo)", 64514, "192.0.2", 82),
+              Server("🇩🇪", "Frankfurt", "Jerman", "Rhein Hosting (demo)", 64515, "198.18.0", 178),
+              Server("🇺🇸", "Los Angeles", "Amerika Serikat", "Pacific Cloud (demo)", 64516, "198.19.0", 196),
+          )
+
+          class ProxyViewModel : ViewModel() {
+              var server by mutableStateOf(servers[0]); private set
+              var ip by mutableStateOf(newIp(servers[0])); private set
+              var protocol by mutableStateOf("HTTPS"); private set
+              var connected by mutableStateOf(false); private set
+              var connecting by mutableStateOf(false); private set
+              var download by mutableLongStateOf(0L); private set
+              var upload by mutableLongStateOf(0L); private set
+              var duration by mutableLongStateOf(0L); private set
+              var ping by mutableStateOf<Int?>(null); private set
+              var remaining by mutableLongStateOf(4 * 3600L + 22 * 60 + 53); private set
+              var publicIp by mutableStateOf("Memuat…"); private set
+              private var job: Job? = null
+
+              init {
+                  val end = SystemClock.elapsedRealtime() + remaining * 1000
+                  viewModelScope.launch {
+                      while (remaining > 0) {
+                          delay(1000)
+                          remaining = ((end - SystemClock.elapsedRealtime()) / 1000).coerceAtLeast(0)
+                      }
+                      disconnect()
+                  }
+              }
+
+              private fun newIp(s: Server) = "${s.prefix}.${(2..254).random()}"
+
+              fun toggle() = if (connected || connecting) disconnect() else connect()
+
+              private fun connect() {
+                  if (remaining == 0L) return
+                  job?.cancel()
+                  download = 0; upload = 0; duration = 0; ping = null
+                  connecting = true
+                  job = viewModelScope.launch {
+                      delay(1500)
+                      ip = newIp(server); connecting = false; connected = true
+                      val start = SystemClock.elapsedRealtime()
+                      while (true) {
+                          ping = server.ping + (-4..6).random()
+                          delay(1000)
+                          duration = (SystemClock.elapsedRealtime() - start) / 1000
+                          download += (20_000L..900_000L).random()
+                          upload += (5_000L..150_000L).random()
+                      }
+                  }
+              }
+
+              private fun disconnect() {
+                  job?.cancel(); connected = false; connecting = false; ping = null
+              }
+
+              fun select(s: Server) {
+                  val reconnect = connected || connecting
+                  disconnect(); server = s; ip = newIp(s)
+                  if (reconnect) connect()
+              }
+
+              fun chooseProtocol(p: String) {
+                  if (p == protocol) return
+                  val reconnect = connected || connecting
+                  disconnect(); protocol = p
+                  if (reconnect) connect()
+              }
+
+              /** IP publik ASLI perangkat (lewat api.ipify.org). */
+              fun checkIp() {
+                  publicIp = "Memuat…"
+                  viewModelScope.launch {
+                      publicIp = withContext(Dispatchers.IO) {
+                          runCatching {
+                              val c = URL("https://api.ipify.org").openConnection() as HttpURLConnection
+                              c.connectTimeout = 5000; c.readTimeout = 5000
+                              c.inputStream.bufferedReader().use { it.readText() }
+                          }.getOrDefault("Gagal memuat, coba lagi")
+                      }
+                  }
+              }
+          }
+          XEOF
+          mkdir -p "$(dirname "app/src/main/java/com/rizz/proxy/MainActivity.kt")"
+          cat > "app/src/main/java/com/rizz/proxy/MainActivity.kt" <<'XEOF'
+          package com.rizz.proxy
+
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.activity.enableEdgeToEdge
+          import androidx.compose.foundation.*
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.shape.*
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.filled.*
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.*
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.graphics.*
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.style.TextOverflow
+          import androidx.compose.ui.unit.*
+          import androidx.lifecycle.viewmodel.compose.viewModel
+          import java.util.Locale
+
+          val CardBg = Color(0xFF1A2133)
+          val Line = Color(0xFF2A3246)
+          val Blue = Color(0xFF4A7BEA)
+          val Soft = Color(0xFF9BB8FF)
+          val Muted = Color(0xFF8089A0)
+          val Amber = Color(0xFFF2C46D)
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  enableEdgeToEdge(
+                      statusBarStyle = androidx.activity.SystemBarStyle.dark(0),
+                      navigationBarStyle = androidx.activity.SystemBarStyle.dark(0))
+                  super.onCreate(savedInstanceState)
+                  setContent {
+                      MaterialTheme(darkColorScheme(primary = Blue, surface = CardBg)) { App(viewModel()) }
+                  }
+              }
+          }
+
+          @Composable
+          fun App(vm: ProxyViewModel) {
+              var tab by androidx.compose.runtime.saveable.rememberSaveable { mutableIntStateOf(0) }
+              val nav = listOf("🚀" to "Koneksi", "🔍" to "Cari", "🌐" to "Cek IP", "👤" to "Akun", "⚙️" to "Pengaturan")
+              Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF17223D), Color(0xFF080B14))))) {
+                  Scaffold(
+                      containerColor = Color.Transparent, contentColor = Color.White,
+                      bottomBar = {
+                          NavigationBar(containerColor = Color(0xFF0D1220)) {
+                              nav.forEachIndexed { i, (icon, label) ->
+                                  NavigationBarItem(
+                                      selected = tab == i,
+                                      onClick = { tab = i; if (i == 2) vm.checkIp() },
+                                      icon = { Text(icon, fontSize = 20.sp) },
+                                      label = { Text(label, fontSize = 11.sp, maxLines = 1) })
+                              }
+                          }
+                      }
+                  ) { pad ->
+                      Column(
+                          Modifier.padding(pad).fillMaxSize().padding(horizontal = 16.dp),
+                          verticalArrangement = Arrangement.spacedBy(12.dp)
+                      ) {
+                          when (tab) {
+                              0 -> Home(vm) { tab = 4 }
+                              1 -> ServerList(vm) { tab = 0 }
+                              2 -> IpCheck(vm)
+                              3 -> Info("Akun", "Pengguna demo", "Sisa masa aktif: ${left(vm.remaining)}")
+                              else -> Info("Pengaturan", "Protokol: ${vm.protocol}", "Mode demo: lalu lintas internet tidak dialihkan atau dienkripsi.")
+                          }
+                      }
+                  }
+              }
+          }
+
+          fun left(s: Long) = String.format(Locale.US, "%d hari %02dj %02dm %02dd",
+              s / 86400, s / 3600 % 24, s / 60 % 60, s % 60)
+
+          @Composable
+          fun Panel(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+              val shape = RoundedCornerShape(24.dp)
+              Column(modifier.clip(shape).background(CardBg).border(1.dp, Line, shape).padding(18.dp), content = content)
+          }
+
+          @Composable
+          fun Home(vm: ProxyViewModel, openSettings: () -> Unit) {
+              Column(Modifier.verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
+                  verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text("🚀", fontSize = 30.sp)
+                      Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                          Text("RIZZ PROXY", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                          Text("Mode demo · simulasi", color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                      }
+                      Text("● ${vm.protocol}", Modifier.border(1.dp, Line, CircleShape).padding(12.dp, 8.dp),
+                          color = Soft, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                      IconButton(openSettings) { Icon(Icons.Default.Settings, "Pengaturan") }
+                  }
+                  val shape = RoundedCornerShape(20.dp)
+                  Text(if (vm.remaining > 0) "⚠️  Masa aktif tinggal ${left(vm.remaining)}" else "⚠️  Masa aktif habis",
+                      Modifier.fillMaxWidth().background(Color(0xFF2E2817), shape)
+                          .border(1.dp, Color(0xFF7A6330), shape).padding(16.dp),
+                      color = Amber, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+
+                  Panel(Modifier.fillMaxWidth()) {
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          Box(Modifier.size(96.dp).background(Color(0xFF090B14), CircleShape)
+                              .border(5.dp, if (vm.connected) Blue else Line, CircleShape), Alignment.Center) {
+                              Text("🚀", fontSize = 40.sp)
+                          }
+                          Column(Modifier.padding(start = 16.dp)) {
+                              Text("● " + when { vm.connected -> "Terhubung"; vm.connecting -> "Menyambung…"; else -> "Terputus" },
+                                  color = if (vm.connected) Color(0xFF5BE39A) else Color.White,
+                                  fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                              Text("${vm.protocol} · ketuk untuk ${if (vm.connected || vm.connecting) "memutus" else "menyambung"}",
+                                  color = Muted, fontSize = 13.sp)
+                              Button(vm::toggle, Modifier.padding(top = 10.dp), enabled = vm.remaining > 0,
+                                  shape = RoundedCornerShape(14.dp),
+                                  colors = ButtonDefaults.buttonColors(containerColor = Blue, contentColor = Color.White)) {
+                                  Icon(Icons.Default.PowerSettingsNew, null, Modifier.size(18.dp))
+                                  Spacer(Modifier.width(6.dp))
+                                  Text(when { vm.connected -> "Putuskan"; vm.connecting -> "Batalkan"; else -> "Sambungkan" })
+                              }
+                          }
+                      }
+                  }
+
+                  val d = vm.duration
+                  Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                      Stat("↓ DOWNLOAD", size(vm.download), Modifier.weight(1f))
+                      Stat("↑ UPLOAD", size(vm.upload), Modifier.weight(1f))
+                  }
+                  Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                      Stat("⏱ DURASI", String.format(Locale.US, "%02d:%02d:%02d", d / 3600, d / 60 % 60, d % 60), Modifier.weight(1f))
+                      Stat("📶 PING", vm.ping?.let { "$it ms" } ?: "—", Modifier.weight(1f))
+                  }
+
+                  Panel(Modifier.fillMaxWidth()) {
+                      val s = vm.server
+                      Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                          Text("📍 IP PROXY", color = Muted, fontWeight = FontWeight.Bold)
+                          Text("IPv4 · AS${s.asn}", Modifier.border(1.dp, Blue, RoundedCornerShape(10.dp)).padding(10.dp, 5.dp),
+                              color = Soft, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                      }
+                      Text(vm.ip, fontSize = 30.sp, fontWeight = FontWeight.ExtraBold)
+                      Text("${s.flag}  ${s.city} · ${s.country}", fontWeight = FontWeight.Bold)
+                      Text(s.isp, color = Muted, fontSize = 13.sp)
+                  }
+
+                  Row(Modifier.fillMaxWidth().border(1.dp, Line, RoundedCornerShape(20.dp)).padding(5.dp)) {
+                      listOf("HTTP", "HTTPS", "SOCKS5").forEach { p ->
+                          val on = p == vm.protocol
+                          Text(p, Modifier.weight(1f).clip(RoundedCornerShape(15.dp))
+                              .background(if (on) Color(0xFF1B2646) else Color.Transparent)
+                              .clickable { vm.chooseProtocol(p) }.padding(vertical = 14.dp),
+                              color = if (on) Soft else Muted, fontWeight = FontWeight.Bold,
+                              textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                      }
+                  }
+              }
+          }
+
+          fun size(b: Long) = when {
+              b < 1024 -> "$b B"
+              b < 1_048_576 -> String.format(Locale.US, "%.1f KB", b / 1024.0)
+              else -> String.format(Locale.US, "%.1f MB", b / 1_048_576.0)
+          }
+
+          @Composable
+          fun Stat(label: String, value: String, modifier: Modifier) = Panel(modifier) {
+              Text(label, color = Muted, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+              Text(value, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+          }
+          XEOF
+          mkdir -p "$(dirname "app/src/main/java/com/rizz/proxy/Screens.kt")"
+          cat > "app/src/main/java/com/rizz/proxy/Screens.kt" <<'XEOF'
+          package com.rizz.proxy
+
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.runtime.saveable.rememberSaveable
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.*
+
+          @Composable
+          fun ServerRow(s: Server, selected: Boolean, onClick: () -> Unit) {
+              Panel(Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+                  Text("${s.flag}  ${s.city} · ${s.country}${if (selected) "  ✓" else ""}", fontWeight = FontWeight.Bold)
+                  Text("${s.isp} · ${s.ping} ms", color = if (selected) Soft else Muted, fontSize = 13.sp)
+              }
+          }
+
+          @Composable
+          fun ColumnScope.ServerList(vm: ProxyViewModel, done: () -> Unit) {
+              var query by rememberSaveable { mutableStateOf("") }
+              Title("Cari server")
+              OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(),
+                  placeholder = { Text("Cari kota atau negara") }, singleLine = true)
+              val found = servers.filter { "${it.city} ${it.country}".contains(query.trim(), true) }
+              if (found.isEmpty()) Text("Lokasi tidak ditemukan. Coba nama negara lain.", color = Muted)
+              LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                  items(found) { s -> ServerRow(s, s == vm.server) { vm.select(s); done() } }
+              }
+          }
+
+          @Composable
+          fun ColumnScope.IpCheck(vm: ProxyViewModel) {
+              Title("Cek IP")
+              Panel(Modifier.fillMaxWidth()) {
+                  Text("IP publik asli perangkat", color = Muted)
+                  Text(vm.publicIp, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                  Text("IP proxy (simulasi): ${vm.ip}", color = Soft)
+                  TextButton(vm::checkIp) { Text("Periksa ulang") }
+              }
+              Text("Pilih server", fontWeight = FontWeight.Bold)
+              LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                  items(servers) { s -> ServerRow(s, s == vm.server) { vm.select(s) } }
+              }
+          }
+
+          @Composable
+          fun Title(text: String) = Text(text, Modifier.padding(top = 16.dp), fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
+
+          @Composable
+          fun Info(title: String, line1: String, line2: String) {
+              Title(title)
+              Panel(Modifier.fillMaxWidth()) {
+                  Text(line1, fontWeight = FontWeight.Bold)
+                  Text(line2, color = Muted)
+              }
+          }
+          XEOF
+          mkdir -p "$(dirname "build.gradle.kts")"
+          cat > "build.gradle.kts" <<'XEOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+          }
+          XEOF
+          mkdir -p "$(dirname "gradle.properties")"
+          cat > "gradle.properties" <<'XEOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx4g
+          XEOF
+          mkdir -p "$(dirname "gradle/wrapper/gradle-wrapper.properties")"
+          cat > "gradle/wrapper/gradle-wrapper.properties" <<'XEOF'
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.9-bin.zip
+          XEOF
+          mkdir -p "$(dirname "settings.gradle.kts")"
+          cat > "settings.gradle.kts" <<'XEOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "RizzProxy"
+          include(":app")
+          XEOF
+      - name: Build APK
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v7
+        with:
+          name: RizzProxy-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+# SELESAI
